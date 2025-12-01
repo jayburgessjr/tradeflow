@@ -1,0 +1,473 @@
+// This is your Prisma schema file
+// Learn more: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// CORE ENTITIES
+// ============================================
+
+enum UserRole {
+  SUPER_ADMIN
+  OWNER
+  STAFF
+}
+
+enum TenantStatus {
+  TRIAL
+  ACTIVE
+  PAST_DUE
+  CANCELLED
+}
+
+enum Industry {
+  HVAC
+  PLUMBING
+  ELECTRICAL
+  GENERAL_CONTRACTOR
+  OTHER
+}
+
+enum LeadSource {
+  WEBSITE_FORM
+  MISSED_CALL
+  GOOGLE_BUSINESS
+  FACEBOOK
+  REFERRAL
+  MANUAL
+  OTHER
+}
+
+enum LeadUrgency {
+  NORMAL
+  URGENT
+  EMERGENCY
+}
+
+enum LeadStatus {
+  NEW
+  IN_PROGRESS
+  SCHEDULED
+  LOST
+  WON
+}
+
+enum JobStatus {
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  NO_SHOW
+}
+
+enum PaidStatus {
+  UNPAID
+  PARTIAL
+  PAID
+}
+
+enum AutomationTrigger {
+  LEAD_CREATED
+  JOB_SCHEDULED
+  JOB_COMPLETED
+  JOB_REMINDER_24H
+  JOB_REMINDER_2H
+  DAYS_AFTER_JOB
+}
+
+enum MessageChannel {
+  SMS
+  EMAIL
+  BOTH
+}
+
+enum MessageTemplateType {
+  LEAD_INTAKE
+  CONFIRMATION
+  REMINDER
+  REVIEW_REQUEST
+  REFERRAL_REQUEST
+  MAINTENANCE_REMINDER
+}
+
+enum ReviewRequestStatus {
+  PENDING
+  SENT
+  COMPLETED
+}
+
+// ============================================
+// SUBSCRIPTION & BILLING
+// ============================================
+
+model Plan {
+  id                  String   @id @default(cuid())
+  name                String   @unique
+  slug                String   @unique
+  priceMonthly        Int      // in cents
+  maxUsers            Int      @default(3)
+  maxLeadsPerMonth    Int      @default(200)
+  features            Json     // flexible feature flags
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  tenants             Tenant[]
+
+  @@map("plans")
+}
+
+// ============================================
+// TENANT (MULTI-TENANCY)
+// ============================================
+
+model Tenant {
+  id                  String        @id @default(cuid())
+  name                String
+  slug                String        @unique
+  industry            Industry
+  logo                String?
+  address             String?
+  phone               String
+  email               String
+  timezone            String        @default("America/New_York")
+
+  // Subscription
+  status              TenantStatus  @default(TRIAL)
+  planId              String
+  plan                Plan          @relation(fields: [planId], references: [id])
+  stripeCustomerId    String?       @unique
+  stripeSubscriptionId String?      @unique
+  trialEndsAt         DateTime?
+
+  // Working hours (JSON: { monday: { start: "09:00", end: "17:00" }, ... })
+  workingHours        Json?
+
+  // Onboarding
+  onboardingCompleted Boolean       @default(false)
+  onboardingStep      Int           @default(0)
+
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  // Relations
+  users               User[]
+  leads               Lead[]
+  customers           Customer[]
+  jobs                Job[]
+  services            Service[]
+  automationRules     AutomationRule[]
+  messageTemplates    MessageTemplate[]
+  reviewRequests      ReviewRequest[]
+
+  @@index([slug])
+  @@index([status])
+  @@map("tenants")
+}
+
+// ============================================
+// USERS & AUTH
+// ============================================
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  password      String    // hashed
+  role          UserRole
+
+  tenantId      String?
+  tenant        Tenant?   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // For staff: availability, specializations, etc
+  metadata      Json?
+
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Relations
+  assignedJobs  Job[]     @relation("TechnicianJobs")
+  sessions      Session[]
+  accounts      Account[]
+
+  @@index([email])
+  @@index([tenantId])
+  @@map("users")
+}
+
+// NextAuth required tables
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+// ============================================
+// LEADS
+// ============================================
+
+model Lead {
+  id                  String        @id @default(cuid())
+  tenantId            String
+  tenant              Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Contact info
+  name                String
+  phone               String
+  email               String?
+  address             String?
+
+  // Lead details
+  source              LeadSource
+  issueDescription    String?
+  urgency             LeadUrgency   @default(NORMAL)
+  status              LeadStatus    @default(NEW)
+  preferredTimeWindow String?
+
+  // Metadata
+  tags                String[]      // e.g., ["water heater", "AC tune-up"]
+  notes               String?
+
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  // Relations
+  customer            Customer?     @relation(fields: [customerId], references: [id])
+  customerId          String?
+  jobs                Job[]
+
+  @@index([tenantId])
+  @@index([status])
+  @@index([createdAt])
+  @@map("leads")
+}
+
+// ============================================
+// CUSTOMERS
+// ============================================
+
+model Customer {
+  id           String   @id @default(cuid())
+  tenantId     String
+  tenant       Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  name         String
+  phone        String
+  email        String?
+  address      String?
+  notes        String?
+
+  metadata     Json?    // flexible field for custom data
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // Relations
+  leads        Lead[]
+  jobs         Job[]
+
+  @@index([tenantId])
+  @@index([phone])
+  @@map("customers")
+}
+
+// ============================================
+// SERVICES
+// ============================================
+
+model Service {
+  id                 String   @id @default(cuid())
+  tenantId           String
+  tenant             Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  name               String
+  description        String?
+  defaultPriceMin    Int?     // in cents
+  defaultPriceMax    Int?     // in cents
+  typicalDuration    Int?     // in minutes
+
+  active             Boolean  @default(true)
+
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  // Relations
+  jobs               Job[]
+
+  @@index([tenantId])
+  @@map("services")
+}
+
+// ============================================
+// JOBS
+// ============================================
+
+model Job {
+  id                String      @id @default(cuid())
+  tenantId          String
+  tenant            Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  customerId        String
+  customer          Customer    @relation(fields: [customerId], references: [id])
+
+  leadId            String?
+  lead              Lead?       @relation(fields: [leadId], references: [id])
+
+  serviceId         String?
+  service           Service?    @relation(fields: [serviceId], references: [id])
+
+  // Job details
+  title             String?
+  description       String?
+  scheduledStart    DateTime
+  scheduledEnd      DateTime
+
+  assignedTechId    String?
+  assignedTech      User?       @relation("TechnicianJobs", fields: [assignedTechId], references: [id])
+
+  status            JobStatus   @default(SCHEDULED)
+
+  // Pricing
+  price             Int?        // in cents
+  depositAmount     Int?        // in cents
+  paidStatus        PaidStatus  @default(UNPAID)
+
+  // Notes and metadata
+  notes             String?
+  metadata          Json?
+
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  completedAt       DateTime?
+
+  // Relations
+  reviewRequests    ReviewRequest[]
+
+  @@index([tenantId])
+  @@index([customerId])
+  @@index([assignedTechId])
+  @@index([status])
+  @@index([scheduledStart])
+  @@map("jobs")
+}
+
+// ============================================
+// AUTOMATIONS
+// ============================================
+
+model AutomationRule {
+  id          String              @id @default(cuid())
+  tenantId    String
+  tenant      Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  name        String
+  trigger     AutomationTrigger
+  channel     MessageChannel
+
+  templateId  String?
+  template    MessageTemplate?    @relation(fields: [templateId], references: [id])
+
+  // Constraints
+  delayMinutes Int?               // delay before sending
+  delayDays    Int?               // for DAYS_AFTER_JOB trigger
+
+  active      Boolean             @default(true)
+
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  @@index([tenantId])
+  @@index([trigger])
+  @@map("automation_rules")
+}
+
+model MessageTemplate {
+  id          String                @id @default(cuid())
+  tenantId    String?
+  tenant      Tenant?               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  name        String
+  type        MessageTemplateType
+  channel     MessageChannel
+
+  subject     String?               // for email
+  body        String                // supports variables like {{customer_name}}, {{job_date}}
+
+  isDefault   Boolean               @default(false) // system defaults (tenantId = null)
+
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+
+  // Relations
+  automationRules AutomationRule[]
+
+  @@index([tenantId])
+  @@index([type])
+  @@map("message_templates")
+}
+
+// ============================================
+// REVIEW REQUESTS
+// ============================================
+
+model ReviewRequest {
+  id          String                @id @default(cuid())
+  tenantId    String
+  tenant      Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  jobId       String
+  job         Job                   @relation(fields: [jobId], references: [id])
+
+  status      ReviewRequestStatus   @default(PENDING)
+  reviewLink  String?
+
+  sentAt      DateTime?
+  completedAt DateTime?
+
+  createdAt   DateTime              @default(now())
+  updatedAt   DateTime              @updatedAt
+
+  @@index([tenantId])
+  @@index([jobId])
+  @@index([status])
+  @@map("review_requests")
+}
